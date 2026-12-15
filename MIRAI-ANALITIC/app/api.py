@@ -69,7 +69,7 @@ async def ingest(file: UploadFile = File(...), multiple_view_choice: str = "firs
         for block in blocks:
             scored_block = submit_exams_to_mirai(block)
             try:
-                record_exams(scored_block)
+                record_exams(scored_block, zip_name=file.filename)
             except Exception:
                 logger.exception("No se pudo registrar un bloque en la base de datos local")
             scored_blocks.append(scored_block)
@@ -81,7 +81,7 @@ async def ingest(file: UploadFile = File(...), multiple_view_choice: str = "firs
         incomplete = exams_df[~full_mask]
         if len(incomplete):
             try:
-                record_exams(incomplete)
+                record_exams(incomplete, zip_name=file.filename)
             except Exception:
                 logger.exception("No se pudo registrar los estudios incompletos en la base de datos local")
 

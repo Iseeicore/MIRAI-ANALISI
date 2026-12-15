@@ -1,6 +1,7 @@
 """Local SQLite registry of analyzed exams: anonymization id, hospital, year and MIRAI scores."""
 import datetime as dt
 import os
+import re
 import sqlite3
 from pathlib import Path
 
@@ -21,9 +22,18 @@ CREATE TABLE IF NOT EXISTS estudios_analizados (
     score_year_4 REAL,
     score_year_5 REAL,
     mirai_error TEXT,
-    analyzed_at TEXT NOT NULL
+    analyzed_at TEXT NOT NULL,
+    zip_name TEXT,
+    estado TEXT
 )
 """
+
+# Columns added after the first release. init_db adds them to databases created before.
+_ADDED_COLUMNS = {"zip_name": "TEXT", "estado": "TEXT"}
+
+# Only <YYYYMMDD>_<8 digits>.zip is stored: it lets the study be found again in MedDream without keeping
+# anything that could carry a patient name (manual downloads are named after the patient).
+_SAFE_ZIP_NAME = re.compile(r"\d{8}_\d{8}\.zip", re.ASCII)
 
 
 def init_db(db_path: str = DB_PATH) -> None:
@@ -31,14 +41,44 @@ def init_db(db_path: str = DB_PATH) -> None:
     conn = sqlite3.connect(db_path)
     try:
         conn.execute(SCHEMA)
+        existing = {r[1] for r in conn.execute("PRAGMA table_info(estudios_analizados)")}
+        for column, ctype in _ADDED_COLUMNS.items():
+            if column not in existing:
+                try:
+                    conn.execute(f"ALTER TABLE estudios_analizados ADD COLUMN {column} {ctype}")
+                except sqlite3.OperationalError as e:  # another process added it between the check and the ALTER
+                    if "duplicate column name" not in str(e):
+                        raise
+        # Rows from before the column existed: derive estado from what is stored (no score = incomplete).
+        conn.execute(
+            """UPDATE estudios_analizados SET estado = CASE
+                   WHEN mirai_error IS NOT NULL THEN 'error'
+                   WHEN score_year_1 IS NULL THEN 'incompleto'
+                   ELSE 'analizado' END
+               WHERE estado IS NULL"""
+        )
         conn.commit()
     finally:
         conn.close()
 
 
-def record_exams(exams_df, db_path: str = DB_PATH) -> None:
-    """Upsert one row per exam (by study_uid): re-analyzing the same study updates it, never duplicates."""
+def _estado(row) -> str:
+    err = row.get("mirai_error")
+    if err is not None and err == err:  # NaN != NaN
+        return "error"
+    full = row.get("full_exam")
+    if full is not None and full == full and int(full) == 0:
+        return "incompleto"
+    return "analizado"
+
+
+def record_exams(exams_df, db_path: str = DB_PATH, zip_name: str | None = None) -> None:
+    """Upsert one row per exam (by study_uid): re-analyzing the same study updates it, never duplicates.
+
+    zip_name is stored only when it matches <YYYYMMDD>_<8 digits>.zip; otherwise it is ignored, and a
+    previously stored name is never erased by a later call without one."""
     init_db(db_path)
+    safe_zip = zip_name if zip_name and _SAFE_ZIP_NAME.fullmatch(zip_name) else None
     now = dt.datetime.now().isoformat(timespec="seconds")
     conn = sqlite3.connect(db_path)
     try:
@@ -49,8 +89,8 @@ def record_exams(exams_df, db_path: str = DB_PATH) -> None:
                 """INSERT INTO estudios_analizados
                    (study_uid, anonymization_id, hospital, study_year, study_date,
                     score_year_1, score_year_2, score_year_3, score_year_4, score_year_5,
-                    mirai_error, analyzed_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                    mirai_error, analyzed_at, zip_name, estado)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(study_uid) DO UPDATE SET
                      anonymization_id=excluded.anonymization_id,
                      hospital=excluded.hospital,
@@ -62,7 +102,9 @@ def record_exams(exams_df, db_path: str = DB_PATH) -> None:
                      score_year_4=excluded.score_year_4,
                      score_year_5=excluded.score_year_5,
                      mirai_error=excluded.mirai_error,
-                     analyzed_at=excluded.analyzed_at
+                     analyzed_at=excluded.analyzed_at,
+                     zip_name=COALESCE(excluded.zip_name, estudios_analizados.zip_name),
+                     estado=excluded.estado
                 """,
                 (
                     row.get("studyuid"),
@@ -77,6 +119,8 @@ def record_exams(exams_df, db_path: str = DB_PATH) -> None:
                     row.get("Year 5"),
                     row.get("mirai_error"),
                     now,
+                    safe_zip,
+                    _estado(row),
                 ),
             )
         conn.commit()

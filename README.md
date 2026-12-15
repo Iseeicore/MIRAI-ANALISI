@@ -7,6 +7,7 @@ Todo corre en contenedores Docker: ni las imágenes DICOM ni los resultados sale
 **Inicio rápido:**
 
 - **Servidor Linux de la red del hospital (uso real):** sección [Despliegue en un servidor Linux de la red](#despliegue-en-un-servidor-linux-de-la-red-paso-a-paso).
+- **Equipo donde MIRAI y Sybil ya están corriendo:** sección [Reutilizar los contenedores que ya están corriendo](#reutilizar-los-contenedores-que-ya-están-corriendo).
 - **PC Windows de desarrollo:** secciones [1](#1-descargar-la-imagen-de-mirai) y [2](#2-levantar-el-backend-completo-con-docker-compose).
 - **Enviar un lote desde otro equipo (supervisor):** sección [Probar desde otra máquina de la red](#probar-desde-otra-máquina-de-la-red-paso-a-paso).
 - **Guías independientes en `docs/`:** [docs/despliegue-linux.md](docs/despliegue-linux.md) (instalar y probar en Linux de principio a fin) y [docs/reinicio.md](docs/reinicio.md) (qué hacer después de apagar o reiniciar el equipo).
@@ -37,6 +38,75 @@ Los puertos `8885`/`8886` son los que indica la guía oficial para MIRAI; `8887`
 (Especificaciones según la guía oficial *Instalación de MIRAI/Sybil* de MIT JCLINIC.)
 
 En Windows, Docker Desktop limita la RAM de la VM de WSL: si MIRAI se cae con `OOMKilled` (ver `docker inspect mirai-container --format '{{.State.OOMKilled}}'`), detener otros contenedores o subir `memory=` en `%UserProfile%\.wslconfig`. En Linux no hay ese límite.
+
+## Reutilizar los contenedores que ya están corriendo
+
+Usar esta sección si el equipo ya tiene MIRAI levantado fuera de este repo. En ese caso **no** ejecutar `docker compose up -d` a secas: intentaría crear otro MIRAI y fallaría porque los puertos `8885`/`8886` ya están ocupados.
+
+### Qué debe existir
+
+| Contenedor | Imagen | Puertos host → contenedor | Uso en este proyecto |
+|---|---|---|---|
+| `mirai` | `mitjclinic/mirai:latest` | `8885` → `5000`, `8886` → `8000` | Modelo de riesgo; la API está en `8885` |
+| `sybil` | `mitjclinic/sybil:latest` | `8887` → `5000`, `8888` → `8000` | Este proyecto no lo usa |
+
+Comprobarlo:
+
+```bash
+docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Ports}}'
+curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8885/dicom/files   # 405 = el endpoint existe (solo acepta POST)
+```
+
+Las imágenes de MIRAI y Sybil no incluyen el resto del stack. La primera vez, Docker todavía necesita internet para descargar `mysql:8.4` y `python:3.11-slim`, e instalar las dependencias de las imágenes propias.
+
+### Levantar solo los servicios propios y conectarlos a MIRAI
+
+Antes, crear el `.env` en la raíz del repo con el script de la [sección 2](#2-levantar-el-backend-completo-con-docker-compose) (solo el bloque que genera el `.env`). Después, desde la raíz del repo:
+
+```bash
+# 0. Crear data/ con tu usuario (si no existe, Docker la crea como root y no se puede escribir en ella)
+mkdir -p data
+
+# 1. MySQL primero, esperando a que quede "healthy"
+docker compose up -d --wait mysql
+
+# 2. Servicios propios; --no-deps evita que Compose cree otro MIRAI
+docker compose up -d --build --no-deps dicom-analyzer dicom-analyzer-api worker-crawl worker-fetch worker-score
+
+# 3. Unir el MIRAI existente a la red del proyecto con el nombre "mirai"
+docker network connect --alias mirai mirai-analisi_default mirai
+```
+
+Los servicios llaman a MIRAI en `http://mirai:5000/dicom/files`, dentro de la red de Docker. El paso 3 hace que ese nombre apunte al contenedor existente, sin recrearlo ni modificar `docker-compose.yml`.
+
+Verificar la conexión (debe imprimir `405`):
+
+```bash
+docker compose exec dicom-analyzer-api python -c "import urllib.request,urllib.error
+try: urllib.request.urlopen('http://mirai:5000/dicom/files', timeout=5)
+except urllib.error.HTTPError as e: print(e.code)"
+```
+
+Para probar el flujo completo, seguir la [sección 4](#4-probar-la-instalación).
+
+### Puertos expuestos a la red
+
+| Puerto | Servicio | Acceso | Protección |
+|---|---|---|---|
+| `8889` | API (`/docs`, `/batches`) | Red local | API key en `/batches*` |
+| `8890` | Panel Streamlit | Red local | Este repo no le configura autenticación |
+| `8885` / `8886` | MIRAI | Red local | **Sin API key** |
+| `8887` / `8888` | Sybil | Red local | Este repo no le configura autenticación |
+| `3307` | MySQL | Solo este equipo | Contraseña |
+
+Desde otro equipo, usar `http://<IP-DEL-SERVIDOR>:8889` (la IP se obtiene con `hostname -I`). Ver la nota de [firewall en Linux](#7-firewall-en-linux-atención): `ufw` no cierra los puertos publicados por Docker.
+
+### Cuidados
+
+- En esta modalidad, usar siempre los comandos de arriba. Un `docker compose up -d` sin `--no-deps` intenta crear el MIRAI del repo.
+- Si el contenedor `mirai` se recrea, repetir el paso 3.
+- Antes de `docker compose down`, desconectarlo: `docker network disconnect mirai-analisi_default mirai`.
+- Los comandos de este README que usan `mirai-container` se refieren al MIRAI creado por el repo; aquí el nombre es `mirai`. `docker compose logs mirai` tampoco aplica: usar `docker logs mirai`.
 
 ## 1. Descargar la imagen de MIRAI
 
